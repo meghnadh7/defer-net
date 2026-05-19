@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+*.egg
+.venv/
+venv/
+*.venv
+
+# Checkpoints & results (large binaries — store in scratch or DVC)
+checkpoints/*.pt
+checkpoints/*.pkl
+results/
+*.ckpt
+
+# Data cache
+.cache/
+*.arrow
+*.json.gz
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# Logs
+logs/
+*.out
+*.err
+wandb/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# macOS
+.DS_Store
+
+# HuggingFace cache
+~/.cache/huggingface/

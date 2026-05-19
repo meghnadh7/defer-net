@@ -1,0 +1,24 @@
+version: "3.9"
+
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./checkpoints:/app/checkpoints
+      - ./configs:/app/configs
+    environment:
+      - CONFIG_PATH=configs/default.yaml
+      - CHECKPOINT_PATH=checkpoints/best.pt
+      - CALIBRATOR_PATH=checkpoints/calibrator.pkl
+
+  dashboard:
+    build: .
+    command: streamlit run dashboard/app.py --server.port 8501 --server.address 0.0.0.0
+    ports:
+      - "8501:8501"
+    depends_on:
+      - api
+    environment:
+      - API_URL=http://api:8000

@@ -1,0 +1,44 @@
+data:
+  dataset_name: "marmal88/skin_cancer"
+  image_size: 224
+  num_classes: 7
+  train_split: 0.70
+  val_split: 0.15
+  cal_split: 0.15        # held out exclusively for conformal calibration
+  num_workers: 4
+  pin_memory: true
+
+model:
+  backbone: "vit_base_patch16_224"
+  pretrained: true
+  freeze_backbone: true  # only train the heads — fine-tune backbone later if needed
+  dropout_p: 0.3
+  feat_dim: 768
+
+training:
+  epochs: 30
+  batch_size: 32
+  lr: 0.001
+  weight_decay: 0.0001
+  annealing_step: 10     # KL weight reaches 1.0 at this epoch
+  seed: 42
+  device: "cuda"         # "mps" for Apple Silicon, "cpu" as fallback
+
+uncertainty:
+  mc_dropout_T: 30       # stochastic forward passes for epistemic uncertainty
+  vacuity_weight: 0.5
+  epistemic_weight: 0.5
+  defer_threshold: 0.35  # tuned on val set — see deferral.tune_threshold
+
+conformal:
+  alpha: 0.10            # target miscoverage rate; 1 - alpha = 90% coverage
+  method: "aps"          # adaptive prediction sets
+
+logging:
+  wandb_project: "defernet"
+  wandb_entity: null     # set to your W&B username
+  log_every_n_steps: 10
+
+paths:
+  checkpoint_dir: "checkpoints"
+  results_dir: "results"
