@@ -1,250 +1,176 @@
-# DeferNet — Uncertainty-Aware Skin Lesion Triage with Selective Deferral
+# DeferNet
 
-> **"When the model doesn't know, it says so."**  
-> A production-grade medical imaging system that classifies 7 types of skin lesions and automatically defers ambiguous cases to a human dermatologist.
+Skin lesion classifier that knows when to say "I don't know." Built on HAM10000 (10k dermatoscopy images, 7 classes) using a frozen ViT-B/16 backbone with an evidential head on top.
 
----
-
-## What It Does
-
-- **Evidential Deep Learning** — replaces standard softmax with a Dirichlet distribution over class probabilities, producing vacuity (lack of evidence) and dissonance (conflicting evidence) as first-class uncertainty signals
-- **MC-Dropout Ensemble** — runs 30 stochastic forward passes through a dedicated dropout head to estimate epistemic (model) uncertainty
-- **Selective Deferral Gate** — fuses both uncertainty signals into a combined score; inputs above a tunable threshold are deferred to a dermatologist rather than classified
-- **Split-Conformal Calibration** — uses MAPIE's Adaptive Prediction Sets (APS) to produce prediction sets with guaranteed 90% marginal coverage on held-out calibration data
-- **Imbalance-Aware Training** — weighted random sampler corrects for severe class imbalance in HAM10000 (melanocytic nevi: ~67% vs vascular lesions: ~1%)
-- **Production API** — FastAPI endpoint accepts JPEG/PNG uploads and returns label, confidence, uncertainty breakdown, prediction set, and deferral decision in a single JSON response
-- **Interactive Dashboard** — Streamlit UI visualizes uncertainty metrics with color-coded gauges and conformal prediction sets
+The core idea: instead of always returning a prediction, the model estimates its own uncertainty and defers ambiguous cases to a human dermatologist. In practice, deferring the least confident 10% of cases bumps accuracy from 75% to ~80%. Defer 30% and it hits 88%.
 
 ---
 
-## Architecture
+## Why I built this
 
-```
-Input Image (224x224)
-       │
-       ▼
-  ViT-B/16 Backbone (frozen ImageNet weights)
-       │  768-dim CLS token
-       ├──────────────────────┐
-       ▼                      ▼
- Evidential Head          MC-Dropout Head
- LayerNorm → Linear(512)  LayerNorm → Dropout(0.3)
- GELU → Dropout(0.1)      Linear(512) → GELU
- Linear(7)                Dropout(0.3) → Linear(7)
-       │                      │
-       ▼                      ▼
- Dirichlet alpha [B,7]    Softmax probs [T,B,7]
-       │                      │
-       ▼                      ▼
- Vacuity + Dissonance     Epistemic Variance
-       │                      │
-       └──────────┬───────────┘
-                  ▼
-         Combined Uncertainty Score
-                  │
-          ┌───────┴────────┐
-          ▼                ▼
-      defer=True       defer=False
-  (refer to MD)     Conformal Pred Set
-                    + Class Label
-```
+Standard classifiers always give an answer. In medical imaging that's a problem — a model that's 70% accurate but confidently wrong on melanoma cases is worse than one that admits uncertainty and asks for help. This project is my attempt at making that deferral mechanism principled rather than just thresholding on softmax confidence (which is notoriously poorly calibrated).
 
-**Key design choices:**
-- Backbone frozen for first training run; unfreeze top transformer blocks for fine-tuning
-- KL annealing prevents posterior collapse in early epochs
-- Calibration split (15%) is held out of training and used exclusively for MAPIE fitting
-- Deferral threshold tuned to achieve 90% coverage on the validation set
+The uncertainty comes from three places:
+- **Vacuity** — the model hasn't seen enough evidence to commit (Dirichlet evidential learning)
+- **Dissonance** — the image looks like multiple classes at once (conflicting Dirichlet beliefs)  
+- **Epistemic** — model variance under MC-Dropout (30 stochastic forward passes)
 
----
-
-## Quick Start
-
-### 1. Install
-
-```bash
-git clone https://github.com/yourusername/defernet.git
-cd defernet
-pip install -e ".[dev]"
-```
-
-### 2. Download Data
-
-```bash
-python scripts/download_data.py
-```
-
-### 3. Train
-
-```bash
-python scripts/train.py --config configs/default.yaml
-```
-
-Training runs for 30 epochs. Best checkpoint (by macro AUROC) is saved to `checkpoints/best.pt`. W&B logging is enabled by default — set `wandb_entity` in `configs/default.yaml` or run `wandb login` first.
-
-### 4. Evaluate
-
-```bash
-python scripts/evaluate.py \
-    --config configs/default.yaml \
-    --checkpoint checkpoints/best.pt
-```
-
-Outputs ECE, macro AUROC, selective accuracy at 70/80/90/100% coverage, and saves reliability diagram + risk-coverage curve to `results/`.
-
-### 5. Serve API
-
-```bash
-uvicorn api.server:app --reload --port 8000
-```
-
-Test with curl:
-```bash
-curl -X POST http://localhost:8000/predict \
-     -F "file=@path/to/lesion.jpg"
-```
-
-### 6. Run Dashboard
-
-```bash
-streamlit run dashboard/app.py
-```
-
-Open `http://localhost:8501` in your browser.
-
-### 7. Docker (API + Dashboard together)
-
-```bash
-docker-compose up --build
-```
-
-API: `http://localhost:8000` | Dashboard: `http://localhost:8501`
-
-### 8. Run Tests
-
-```bash
-pytest tests/ -v --tb=short
-```
-
----
-
-## HPC: Northeastern Discovery Cluster
-
-DeferNet is designed to run on Northeastern's Discovery cluster with A100 GPUs.
-
-### Environment Setup
-
-```bash
-# Load modules
-module load python/3.11.4
-module load cuda/12.1
-module load gcc/12.1.0
-
-# Create environment
-python -m venv ~/.venvs/defernet
-source ~/.venvs/defernet/bin/activate
-pip install -e ".[dev]"
-```
-
-### SLURM Job Script
-
-```bash
-#!/bin/bash
-#SBATCH --job-name=defernet-train
-#SBATCH --partition=gpu
-#SBATCH --gres=gpu:a100:1
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=64G
-#SBATCH --time=06:00:00
-#SBATCH --output=logs/defernet_%j.out
-#SBATCH --error=logs/defernet_%j.err
-
-source ~/.venvs/defernet/bin/activate
-cd /work/yourusername/defernet
-
-python scripts/download_data.py
-python scripts/train.py --config configs/default.yaml
-python scripts/evaluate.py \
-    --config configs/default.yaml \
-    --checkpoint checkpoints/best.pt
-```
-
-Submit with:
-```bash
-mkdir -p logs
-sbatch slurm_train.sh
-```
-
-### Config Adjustments for Discovery
-
-In `configs/default.yaml`, update:
-```yaml
-training:
-  device: "cuda"
-  batch_size: 64      # A100 has 80GB VRAM
-  num_workers: 8
-
-model:
-  freeze_backbone: false   # Unfreeze for full fine-tuning on A100
-```
+On top of that, I added split-conformal calibration via MAPIE so the prediction sets have a statistical 90% coverage guarantee — not just "here's our best guess" but "the true class is in this set 9 out of 10 times."
 
 ---
 
 ## Results
 
-| Metric | Value |
-|---|---|
-| Macro AUROC | — |
-| Unselective Accuracy | — |
-| ECE | — |
-| Selective Acc @ 90% coverage | — |
-| Selective Acc @ 80% coverage | — |
-| Selective Acc @ 70% coverage | — |
-| Conformal Coverage (nominal 90%) | — |
-| OOD AUROC | — |
-| Deferral Rate | — |
+Trained 30 epochs on a V100-SXM2 (32GB) on Northeastern's Discovery cluster. Frozen backbone, only the two classification heads were trained (~797k parameters).
 
-*Results to be filled after training on HAM10000.*
+| | |
+|---|---|
+| Macro AUROC | **0.944** |
+| Accuracy (full) | 75.3% |
+| Accuracy @ 90% coverage | **79.8%** |
+| Accuracy @ 80% coverage | **84.0%** |
+| Accuracy @ 70% coverage | **88.4%** |
+| ECE | 23.5% |
+| Deferral threshold τ | 0.446 |
+
+ECE is high — the model is overconfident on its correct predictions. The conformal calibration handles this at inference time by widening the prediction sets, but it's something worth fixing with temperature scaling in a future run.
 
 ---
 
-## Project Structure
+## Setup
+
+```bash
+git clone https://github.com/meghnadh7/defer-net.git
+cd defer-net
+pip install -e ".[dev]"
+```
+
+Python 3.11+ required. If you're on a Mac with MPS, training will work but slowly — set `device: mps` in the config.
+
+---
+
+## Usage
+
+**Download data** (streams from HuggingFace, ~3GB, cached locally after first run):
+```bash
+python scripts/download_data.py
+```
+
+**Train:**
+```bash
+python scripts/train.py --config configs/default.yaml
+```
+
+Best checkpoint saved to `checkpoints/best.pt` by macro AUROC. W&B logging is on by default — either run `wandb login` or set `wandb_project: null` in the config to skip it.
+
+**Evaluate** (runs conformal calibration + plots risk-coverage curve):
+```bash
+python scripts/evaluate.py --checkpoint checkpoints/best.pt
+```
+
+**API:**
+```bash
+uvicorn api.server:app --reload --port 8000
+
+# test it
+curl -X POST http://localhost:8000/predict -F "file=@lesion.jpg"
+```
+
+Response looks like:
+```json
+{
+  "label": "melanoma",
+  "confidence": 0.71,
+  "vacuity": 0.18,
+  "dissonance": 0.09,
+  "combined_score": 0.15,
+  "prediction_set": ["melanoma", "benign_keratosis"],
+  "conformal_coverage": 0.90,
+  "defer": false,
+  "defer_reason": null
+}
+```
+
+**Dashboard:**
+```bash
+streamlit run dashboard/app.py
+```
+
+**Docker:**
+```bash
+docker-compose up --build
+```
+
+**Tests:**
+```bash
+pytest tests/ -v
+```
+
+---
+
+## Architecture
+
+ViT-B/16 pretrained on ImageNet-21k, backbone frozen. Two heads share the same 768-dim CLS token output:
 
 ```
-defernet/
-├── defernet/           # Core library
-│   ├── __init__.py
-│   ├── data.py         # HAM10000 loading, augmentation, splits
-│   ├── model.py        # ViT-B/16 + evidential + MC-Dropout heads
-│   ├── loss.py         # Dirichlet evidential loss (Sensoy et al. 2018)
-│   ├── uncertainty.py  # Vacuity, dissonance, MC-Dropout inference
-│   ├── calibration.py  # MAPIE split-conformal calibration
-│   ├── deferral.py     # Threshold gate + selective accuracy
-│   └── metrics.py      # ECE, reliability diagram, risk-coverage, AUROC
-├── api/
-│   ├── schemas.py      # Pydantic request/response models
-│   └── server.py       # FastAPI inference endpoint
-├── dashboard/
-│   └── app.py          # Streamlit visualization UI
-├── scripts/
-│   ├── train.py        # Training loop with W&B logging
-│   ├── evaluate.py     # Full evaluation suite
-│   └── download_data.py
-├── tests/              # pytest test suite
-├── configs/
-│   └── default.yaml    # All hyperparameters
-├── notebooks/          # Step-by-step exploration notebooks
-├── checkpoints/        # Saved model weights (git-ignored)
-├── Dockerfile
-├── docker-compose.yml
-└── .github/workflows/ci.yml
+ViT-B/16 (frozen)
+    │
+    ├─── Evidential head: LayerNorm → Linear(512) → GELU → Dropout → Linear(7)
+    │         outputs Dirichlet concentration params (not logits)
+    │
+    └─── MC-Dropout head: LayerNorm → Dropout(0.3) → Linear(512) → GELU → Dropout(0.3) → Linear(7)
+              run 30x at inference with dropout active
 ```
+
+The loss is the Dirichlet evidential loss from [Sensoy et al., NeurIPS 2018](https://arxiv.org/abs/1806.01768): NLL under the Dirichlet predictive + KL regularizer that penalizes off-class evidence. KL weight ramps from 0→1 over the first 10 epochs so the model can form beliefs before we start squeezing vacuity.
+
+HAM10000 is heavily imbalanced (melanocytic nevi ~67% of samples). I used a weighted random sampler during training — without it the model just predicts nevi for everything.
+
+---
+
+## Project layout
+
+```
+defernet/          core library (data, model, loss, uncertainty, calibration, deferral, metrics)
+api/               FastAPI server + Pydantic schemas
+dashboard/         Streamlit UI
+scripts/           train, evaluate, download_data
+tests/             pytest suite
+configs/           default.yaml — all hyperparameters in one place
+hpc/               SLURM scripts for Northeastern Discovery cluster
+notebooks/         exploration notebooks (WIP)
+```
+
+---
+
+## HPC (Northeastern Discovery)
+
+Scripts are in `hpc/`. Tested on V100-SXM2 nodes with CUDA 12.8 and Python 3.13.
+
+```bash
+# one-time setup on a login node
+bash hpc/setup_env.sh
+
+# download dataset to /scratch (do this before submitting training)
+sbatch hpc/download_data.sbatch
+
+# train (~2-3 hours on V100)
+sbatch hpc/train.sbatch
+
+# evaluate
+sbatch hpc/evaluate.sbatch
+```
+
+A few things I ran into that aren't obvious:
+- The `explorer-*` nodes don't have `sbatch` — you need to SSH to a login node first
+- Compute nodes don't have internet, so W&B runs in offline mode and you sync after: `wandb sync wandb/offline-run-*`
+- Dataset HuggingFace cache should go to `/scratch/$USER` not home (quota)
 
 ---
 
 ## References
 
-- Sensoy, M., Kaplan, L., & Kandemir, M. (2018). Evidential Deep Learning to Quantify Classification Uncertainty. *NeurIPS 2018*. [arXiv:1806.01768](https://arxiv.org/abs/1806.01768)
-- Angelopoulos, A. N., & Bates, S. (2021). A Gentle Introduction to Conformal Prediction and Distribution-Free Uncertainty Quantification. [arXiv:2107.07511](https://arxiv.org/abs/2107.07511)
-- Gal, Y., & Ghahramani, Z. (2016). Dropout as a Bayesian Approximation. *ICML 2016*.
-- Tschandl, P., et al. (2018). The HAM10000 dataset: A large collection of multi-source dermatoscopic images of common pigmented skin lesions. *Scientific Data*.
-- MAPIE: Model Agnostic Prediction Interval Estimator. [GitHub](https://github.com/scikit-learn-contrib/MAPIE)
+- Sensoy et al. (2018). Evidential Deep Learning to Quantify Classification Uncertainty. *NeurIPS*. [arXiv:1806.01768](https://arxiv.org/abs/1806.01768)
+- Angelopoulos & Bates (2021). A Gentle Introduction to Conformal Prediction. [arXiv:2107.07511](https://arxiv.org/abs/2107.07511)
+- Gal & Ghahramani (2016). Dropout as a Bayesian Approximation. *ICML*.
+- Tschandl et al. (2018). The HAM10000 dataset. *Scientific Data*.
